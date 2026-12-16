@@ -107,23 +107,47 @@ final class ModelStore: ObservableObject {
         if let variant = model.coreML?.variant {
             let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
                 .appendingPathComponent(variant, isDirectory: true)
-            if FileManager.default.fileExists(atPath: docs.appendingPathComponent("TextDecoder.mlmodelc").path) {
-                return docs
-            }
+            if Self.coreMLComplete(docs) { return docs }
         }
         // Where WhisperKit puts it, worked out from today's app folder. Never
         // trust a saved full path alone: iOS can move the app's data folder
         // on an update, and the saved path then points nowhere although the
         // files are still here (the model looked "not downloaded").
         if let core = model.coreML {
-            let folder = dir.appendingPathComponent("models/\(core.repo)/\(core.variant)", isDirectory: true)
-            if FileManager.default.fileExists(atPath: folder.appendingPathComponent("TextDecoder.mlmodelc").path) {
-                return folder
+            let folder = coreMLRepoFolder(core.repo).appendingPathComponent(core.variant, isDirectory: true)
+            if Self.coreMLComplete(folder) { return folder }
+        }
+        guard let path = UserDefaults.standard.string(forKey: "coreml.\(model.id)") else { return nil }
+        let saved = URL(fileURLWithPath: path, isDirectory: true)
+        return Self.coreMLComplete(saved) ? saved : nil
+    }
+
+    /// Where WhisperKit keeps a Core ML repo: the model folder, and the Hub
+    /// library's notes on which files it already downloaded (`.cache`).
+    func coreMLRepoFolder(_ repo: String) -> URL {
+        dir.appendingPathComponent("models/\(repo)", isDirectory: true)
+    }
+
+    /// The parts WhisperKit loads, in its order.
+    static let coreMLParts = ["MelSpectrogram", "AudioEncoder", "TextDecoder"]
+
+    /// Whether every part of a Core ML model is on the phone. A download
+    /// that stopped part way (the app closed, the connection dropped, the
+    /// phone ran out of room) can leave a part missing or empty, and Core ML
+    /// then fails with "Unable to load model … Compile the model with Xcode".
+    /// Checking one folder's name wasn't enough: a user had TextDecoder but a
+    /// broken MelSpectrogram, so the model counted as downloaded and never loaded.
+    static func coreMLComplete(_ folder: URL) -> Bool {
+        let fm = FileManager.default
+        for part in coreMLParts {
+            let base = folder.appendingPathComponent("\(part).mlmodelc", isDirectory: true)
+            for file in ["coremldata.bin", "model.mil", "weights/weight.bin"] {
+                let path = base.appendingPathComponent(file).path
+                guard let size = (try? fm.attributesOfItem(atPath: path))?[.size] as? NSNumber,
+                      size.int64Value > 0 else { return false }
             }
         }
-        guard let path = UserDefaults.standard.string(forKey: "coreml.\(model.id)"),
-              FileManager.default.fileExists(atPath: path) else { return nil }
-        return URL(fileURLWithPath: path)
+        return true
     }
 
     var punctuationDir: URL { dir.appendingPathComponent(PunctuationModel.dirName, isDirectory: true) }
@@ -203,6 +227,13 @@ final class ModelStore: ObservableObject {
     private static let pendingKey = "pendingDownload"
 
     func resumePendingDownload() {
+        // A Core ML model that was downloaded before but has a part missing
+        // (an older build counted it as done): fetch the rest.
+        if selected.coreML != nil, !isInstalled(selected), progress[selected.id] == nil,
+           let core = selected.coreML,
+           FileManager.default.fileExists(atPath: coreMLRepoFolder(core.repo).appendingPathComponent(core.variant).path) {
+            UserDefaults.standard.set(selected.id, forKey: Self.pendingKey)
+        }
         guard let id = UserDefaults.standard.string(forKey: Self.pendingKey),
               let model = SpeechModel.all.first(where: { $0.id == id }) else { return }
         if isInstalled(model) {
@@ -241,7 +272,7 @@ final class ModelStore: ObservableObject {
                 let folder = try await ResumableDownload.withRetries(retryAny: true, onRetry: { [weak self] waiting in
                     Task { @MainActor in self?.setRetrying(model.id, waiting) }
                 }) {
-                    try await NeuralEngineModels.download(
+                    let folder = try await NeuralEngineModels.download(
                         repo: coreML.repo, variant: coreML.variant, into: dir
                     ) { [weak self] fraction in
                         Task { @MainActor in
@@ -250,6 +281,11 @@ final class ModelStore: ObservableObject {
                             self?.progress[model.id] = max(now, fraction)
                         }
                     }
+                    // The Hub library can return with files missing (it
+                    // returns early when stopped part way). Try again: the
+                    // next pass fetches only what's missing.
+                    guard Self.coreMLComplete(folder) else { throw IncompleteModelError() }
+                    return folder
                 }
                 UserDefaults.standard.set(folder.path, forKey: "coreml.\(model.id)")
             } catch {
@@ -258,6 +294,42 @@ final class ModelStore: ObservableObject {
             return
         }
         await fetch(id: model.id, items: [(model.url, file(for: model))])
+    }
+
+    /// Core ML's error for a model folder it can't read: "Unable to load
+    /// model: file:///…/MelSpectrogram.mlmodelc/. Compile the model with
+    /// Xcode or `MLModel.compileModel(at:)`." It means a file is missing or
+    /// damaged, not that the phone can't run the model.
+    static func isBrokenCoreMLFile(_ error: Error) -> Bool {
+        let text = "\(error.localizedDescription) \(error)"
+        return text.contains("Unable to load model") || text.contains("compileModel(at:)")
+    }
+
+    /// Remove the part of a Core ML model that failed to load, and the Hub
+    /// library's note that it was downloaded, so the next download fetches
+    /// just that part. Removes the whole model if the error doesn't say which.
+    func removeBrokenCoreMLPart(_ model: SpeechModel, error: Error) {
+        guard let core = model.coreML else { return }
+        let text = "\(error.localizedDescription) \(error)"
+        guard let part = Self.coreMLParts.first(where: { text.contains("\($0).mlmodelc") }) else {
+            delete(model)
+            return
+        }
+        let fm = FileManager.default
+        let repo = coreMLRepoFolder(core.repo)
+        let name = "\(part).mlmodelc"
+        try? fm.removeItem(at: repo.appendingPathComponent(core.variant).appendingPathComponent(name))
+        try? fm.removeItem(at: repo.appendingPathComponent(".cache/huggingface/download/\(core.variant)/\(name)"))
+        if let path = UserDefaults.standard.string(forKey: "coreml.\(model.id)") {
+            try? fm.removeItem(at: URL(fileURLWithPath: path).appendingPathComponent(name))
+        }
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        try? fm.removeItem(at: docs.appendingPathComponent(core.variant).appendingPathComponent(name))
+        objectWillChange.send()
+    }
+
+    struct IncompleteModelError: LocalizedError {
+        var errorDescription: String? { "পুরো মডেলটা নামেনি। আবার ডাউনলোড চাপুন, বাকিটুকু নামবে।" }
     }
 
     func downloadPunctuation() async {
@@ -280,6 +352,9 @@ final class ModelStore: ObservableObject {
         if let variant = model.coreML?.variant {
             // The copy WhisperKit downloaded, and a test copy in Documents.
             if let folder = coreMLFolder(for: model) { try? fm.removeItem(at: folder) }
+            // The whole repo folder, with the Hub library's notes on what it
+            // downloaded, so a new download fetches every file again.
+            if let repo = model.coreML?.repo { try? fm.removeItem(at: coreMLRepoFolder(repo)) }
             if let path = UserDefaults.standard.string(forKey: "coreml.\(model.id)") {
                 try? fm.removeItem(atPath: path)
                 UserDefaults.standard.removeObject(forKey: "coreml.\(model.id)")

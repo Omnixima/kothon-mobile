@@ -515,9 +515,19 @@ final class DictationService: ObservableObject {
             guard let folder = store.coreMLFolder(for: model) else {
                 throw EngineError(message: "আগে কথন অ্যাপে মডেল ডাউনলোড করুন")
             }
-            let loaded = try await NeuralEngineEngine(
-                model: model, folder: folder,
-                punctuationDir: store.punctuationInstalled ? store.punctuationDir : nil)
+            let loaded: NeuralEngineEngine
+            do {
+                loaded = try await NeuralEngineEngine(
+                    model: model, folder: folder,
+                    punctuationDir: store.punctuationInstalled ? store.punctuationDir : nil)
+            } catch let error where ModelStore.isBrokenCoreMLFile(error) {
+                // A file of the model is damaged (e.g. a download cut short).
+                // Trying again gives the same error every time, so remove the
+                // damaged part and download it again.
+                store.removeBrokenCoreMLPart(model, error: error)
+                Task { await store.download(model) }
+                throw EngineError(message: "নিখুঁত মডেলের একটা অংশ ঠিকমতো নামেনি। আবার নামানো হচ্ছে, শেষ হলে নিজেই চালু হবে।")
+            }
             _ = try? await run(loaded, [Float](repeating: 0, count: 16_000), DictationSettings())
             engine = loaded
             engineModelID = modelID
